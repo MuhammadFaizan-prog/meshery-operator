@@ -239,132 +239,91 @@ func TestMeshSyncTierConfigConversionRoundTrip(t *testing.T) {
 	}
 }
 
+const (
+	isolationAnnotationKey   = "key"
+	isolationAnnotationValue = "original"
+	isolationOwnerKind       = "Test"
+	isolationOwnerName       = "owner"
+	isolationFinalizer       = "meshery.io/test-finalizer"
+	isolationMutatedValue    = "changed"
+)
+
+// isolationTestObjectMeta returns ObjectMeta populated with every map and slice
+// field TestBrokerConversionObjectMetaIsolation checks for aliasing.
+func isolationTestObjectMeta() metav1.ObjectMeta {
+	return metav1.ObjectMeta{
+		Name:            testBrokerName,
+		Labels:          map[string]string{metadataEnvKey: productionEnvValue},
+		Annotations:     map[string]string{isolationAnnotationKey: isolationAnnotationValue},
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: isolationOwnerKind, Name: isolationOwnerName, UID: types.UID("owner-uid")}},
+		Finalizers:      []string{isolationFinalizer},
+	}
+}
+
+// assertObjectMetaIsolated checks that dst holds copies of src's owner
+// references, finalizers, annotations and labels, then mutates dst and checks
+// src is unchanged. srcName is how src is named in failure messages.
+func assertObjectMetaIsolated(t *testing.T, srcName string, src, dst *metav1.ObjectMeta) {
+	t.Helper()
+	if !reflect.DeepEqual(dst.OwnerReferences, src.OwnerReferences) || !reflect.DeepEqual(dst.Finalizers, src.Finalizers) {
+		t.Fatalf("ObjectMeta slices were not copied: ownerReferences=%v finalizers=%v", dst.OwnerReferences, dst.Finalizers)
+	}
+	dst.OwnerReferences[0].Name = isolationMutatedValue
+	dst.Finalizers[0] = isolationMutatedValue
+	if src.OwnerReferences[0].Name != isolationOwnerName || src.Finalizers[0] != isolationFinalizer {
+		t.Errorf("Leaked ObjectMeta slice mutation: ownerReferences=%v finalizers=%v", src.OwnerReferences, src.Finalizers)
+	}
+	if dst.Annotations[isolationAnnotationKey] != isolationAnnotationValue {
+		t.Fatalf("Converted annotation = %q, want original", dst.Annotations[isolationAnnotationKey])
+	}
+	dst.Annotations[isolationAnnotationKey] = isolationMutatedValue
+	if src.Annotations[isolationAnnotationKey] != isolationAnnotationValue {
+		t.Errorf("Leaked annotation mutation: got %q", src.Annotations[isolationAnnotationKey])
+	}
+	dst.Labels[metadataEnvKey] = stagingEnvValue
+	if src.Labels[metadataEnvKey] != productionEnvValue {
+		t.Errorf("Leaked metadata mutation: %s.Labels['env'] = %q, want 'production'", srcName, src.Labels["env"])
+	}
+}
+
 // TestBrokerConversionObjectMetaIsolation ensures converted objects do not share
 // label/annotation maps with their source, in both conversion directions and for
 // both kinds.
 func TestBrokerConversionObjectMetaIsolation(t *testing.T) {
 	t.Run("Broker ConvertTo", func(t *testing.T) {
-		orig := &Broker{ObjectMeta: metav1.ObjectMeta{
-			Name:            testBrokerName,
-			Labels:          map[string]string{metadataEnvKey: productionEnvValue},
-			Annotations:     map[string]string{"key": "original"},
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Test", Name: "owner", UID: types.UID("owner-uid")}},
-			Finalizers:      []string{"meshery.io/test-finalizer"},
-		}}
+		orig := &Broker{ObjectMeta: isolationTestObjectMeta()}
 		hub := &v1alpha2.Broker{}
 		if err := orig.ConvertTo(hub); err != nil {
 			t.Fatalf("ConvertTo failed: %v", err)
 		}
-		if !reflect.DeepEqual(hub.OwnerReferences, orig.OwnerReferences) || !reflect.DeepEqual(hub.Finalizers, orig.Finalizers) {
-			t.Fatalf("ObjectMeta slices were not copied: ownerReferences=%v finalizers=%v", hub.OwnerReferences, hub.Finalizers)
-		}
-		hub.OwnerReferences[0].Name = "changed"
-		hub.Finalizers[0] = "changed"
-		if orig.OwnerReferences[0].Name != "owner" || orig.Finalizers[0] != "meshery.io/test-finalizer" {
-			t.Errorf("Leaked ObjectMeta slice mutation: ownerReferences=%v finalizers=%v", orig.OwnerReferences, orig.Finalizers)
-		}
-		if hub.Annotations["key"] != "original" {
-			t.Fatalf("Converted annotation = %q, want original", hub.Annotations["key"])
-		}
-		hub.Annotations["key"] = "changed"
-		if orig.Annotations["key"] != "original" {
-			t.Errorf("Leaked annotation mutation: got %q", orig.Annotations["key"])
-		}
-		hub.Labels[metadataEnvKey] = stagingEnvValue
-		if orig.Labels[metadataEnvKey] != productionEnvValue {
-			t.Errorf("Leaked metadata mutation: orig.Labels['env'] = %q, want 'production'", orig.Labels["env"])
-		}
+		assertObjectMetaIsolated(t, "orig", &orig.ObjectMeta, &hub.ObjectMeta)
 	})
 
 	t.Run("Broker ConvertFrom", func(t *testing.T) {
-		hub := &v1alpha2.Broker{ObjectMeta: metav1.ObjectMeta{
-			Name:            testBrokerName,
-			Labels:          map[string]string{metadataEnvKey: productionEnvValue},
-			Annotations:     map[string]string{"key": "original"},
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Test", Name: "owner", UID: types.UID("owner-uid")}},
-			Finalizers:      []string{"meshery.io/test-finalizer"},
-		}}
+		hub := &v1alpha2.Broker{ObjectMeta: isolationTestObjectMeta()}
 		spoke := &Broker{}
 		if err := spoke.ConvertFrom(hub); err != nil {
 			t.Fatalf("ConvertFrom failed: %v", err)
 		}
-		if !reflect.DeepEqual(spoke.OwnerReferences, hub.OwnerReferences) || !reflect.DeepEqual(spoke.Finalizers, hub.Finalizers) {
-			t.Fatalf("ObjectMeta slices were not copied: ownerReferences=%v finalizers=%v", spoke.OwnerReferences, spoke.Finalizers)
-		}
-		spoke.OwnerReferences[0].Name = "changed"
-		spoke.Finalizers[0] = "changed"
-		if hub.OwnerReferences[0].Name != "owner" || hub.Finalizers[0] != "meshery.io/test-finalizer" {
-			t.Errorf("Leaked ObjectMeta slice mutation: ownerReferences=%v finalizers=%v", hub.OwnerReferences, hub.Finalizers)
-		}
-		if spoke.Annotations["key"] != "original" {
-			t.Fatalf("Converted annotation = %q, want original", spoke.Annotations["key"])
-		}
-		spoke.Annotations["key"] = "changed"
-		if hub.Annotations["key"] != "original" {
-			t.Errorf("Leaked annotation mutation: got %q", hub.Annotations["key"])
-		}
-		spoke.Labels[metadataEnvKey] = stagingEnvValue
-		if hub.Labels[metadataEnvKey] != productionEnvValue {
-			t.Errorf("Leaked metadata mutation: hub.Labels['env'] = %q, want 'production'", hub.Labels["env"])
-		}
+		assertObjectMetaIsolated(t, "hub", &hub.ObjectMeta, &spoke.ObjectMeta)
 	})
 
 	t.Run("MeshSync ConvertTo", func(t *testing.T) {
-		orig := &MeshSync{ObjectMeta: metav1.ObjectMeta{Name: testBrokerName, Labels: map[string]string{metadataEnvKey: productionEnvValue}, Annotations: map[string]string{"key": "original"},
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Test", Name: "owner", UID: types.UID("owner-uid")}},
-			Finalizers:      []string{"meshery.io/test-finalizer"}}}
+		orig := &MeshSync{ObjectMeta: isolationTestObjectMeta()}
 		hub := &v1alpha2.MeshSync{}
 		if err := orig.ConvertTo(hub); err != nil {
 			t.Fatalf("ConvertTo failed: %v", err)
 		}
-		if !reflect.DeepEqual(hub.OwnerReferences, orig.OwnerReferences) || !reflect.DeepEqual(hub.Finalizers, orig.Finalizers) {
-			t.Fatalf("ObjectMeta slices were not copied: ownerReferences=%v finalizers=%v", hub.OwnerReferences, hub.Finalizers)
-		}
-		hub.OwnerReferences[0].Name = "changed"
-		hub.Finalizers[0] = "changed"
-		if orig.OwnerReferences[0].Name != "owner" || orig.Finalizers[0] != "meshery.io/test-finalizer" {
-			t.Errorf("Leaked ObjectMeta slice mutation: ownerReferences=%v finalizers=%v", orig.OwnerReferences, orig.Finalizers)
-		}
-		if hub.Annotations["key"] != "original" {
-			t.Fatalf("Converted annotation = %q, want original", hub.Annotations["key"])
-		}
-		hub.Annotations["key"] = "changed"
-		if orig.Annotations["key"] != "original" {
-			t.Errorf("Leaked annotation mutation: got %q", orig.Annotations["key"])
-		}
-		hub.Labels[metadataEnvKey] = stagingEnvValue
-		if orig.Labels[metadataEnvKey] != productionEnvValue {
-			t.Errorf("Leaked metadata mutation: orig.Labels['env'] = %q, want 'production'", orig.Labels["env"])
-		}
+		assertObjectMetaIsolated(t, "orig", &orig.ObjectMeta, &hub.ObjectMeta)
 	})
 
 	t.Run("MeshSync ConvertFrom", func(t *testing.T) {
-		hub := &v1alpha2.MeshSync{ObjectMeta: metav1.ObjectMeta{Name: testBrokerName, Labels: map[string]string{metadataEnvKey: productionEnvValue}, Annotations: map[string]string{"key": "original"},
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Test", Name: "owner", UID: types.UID("owner-uid")}},
-			Finalizers:      []string{"meshery.io/test-finalizer"}}}
+		hub := &v1alpha2.MeshSync{ObjectMeta: isolationTestObjectMeta()}
 		spoke := &MeshSync{}
 		if err := spoke.ConvertFrom(hub); err != nil {
 			t.Fatalf("ConvertFrom failed: %v", err)
 		}
-		if !reflect.DeepEqual(spoke.OwnerReferences, hub.OwnerReferences) || !reflect.DeepEqual(spoke.Finalizers, hub.Finalizers) {
-			t.Fatalf("ObjectMeta slices were not copied: ownerReferences=%v finalizers=%v", spoke.OwnerReferences, spoke.Finalizers)
-		}
-		spoke.OwnerReferences[0].Name = "changed"
-		spoke.Finalizers[0] = "changed"
-		if hub.OwnerReferences[0].Name != "owner" || hub.Finalizers[0] != "meshery.io/test-finalizer" {
-			t.Errorf("Leaked ObjectMeta slice mutation: ownerReferences=%v finalizers=%v", hub.OwnerReferences, hub.Finalizers)
-		}
-		if spoke.Annotations["key"] != "original" {
-			t.Fatalf("Converted annotation = %q, want original", spoke.Annotations["key"])
-		}
-		spoke.Annotations["key"] = "changed"
-		if hub.Annotations["key"] != "original" {
-			t.Errorf("Leaked annotation mutation: got %q", hub.Annotations["key"])
-		}
-		spoke.Labels[metadataEnvKey] = stagingEnvValue
-		if hub.Labels[metadataEnvKey] != productionEnvValue {
-			t.Errorf("Leaked metadata mutation: hub.Labels['env'] = %q, want 'production'", hub.Labels["env"])
-		}
+		assertObjectMetaIsolated(t, "hub", &hub.ObjectMeta, &spoke.ObjectMeta)
 	})
 }
 
