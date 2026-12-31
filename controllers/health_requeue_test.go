@@ -87,113 +87,118 @@ func assertReconcileContract(t *testing.T, res ctrl.Result, err error, wantReque
 func TestHealthCheckRequeueContract(t *testing.T) {
 	scheme := healthTestScheme(t)
 
-	t.Run("BrokerReconciler unready StatefulSet requeues after 5s without error", func(t *testing.T) {
-		b := &mesheryv1alpha1.Broker{
-			ObjectMeta: metav1.ObjectMeta{Name: testBrokerName, Namespace: testMesheryNamespace, Finalizers: []string{brokerFinalizer, otherFinalizer}},
-			Spec:       mesheryv1alpha1.BrokerSpec{Size: 1},
-			Status: mesheryv1alpha1.BrokerStatus{Conditions: []metav1.Condition{
-				{Type: legacyProcessingCondition, Status: metav1.ConditionTrue, Reason: "Reconciling"},
-			}},
-		}
-		base := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&mesheryv1alpha1.Broker{}).WithObjects(b).Build()
-		c := interceptor.NewClient(base, interceptor.Funcs{Patch: ssaCreateOrIgnore})
-		r := &BrokerReconciler{Client: c, Scheme: scheme, Log: logr.Discard(), KubeConfig: &rest.Config{}}
+	t.Run("BrokerReconciler unready StatefulSet requeues after 5s without error", func(t *testing.T) { checkBrokerUnreadyRequeues(t, scheme) })
+	t.Run("BrokerReconciler API lookup error returns err without RequeueAfter", func(t *testing.T) { checkBrokerLookupErrorReturnsErr(t, scheme) })
+	t.Run("MeshSyncReconciler unready Deployment requeues after 5s without error", func(t *testing.T) { checkMeshSyncUnreadyRequeues(t, scheme) })
+	t.Run("MeshSyncReconciler API lookup error returns err without RequeueAfter", func(t *testing.T) { checkMeshSyncLookupErrorReturnsErr(t, scheme) })
+}
 
-		res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(b)})
-		assertReconcileContract(t, res, err, healthCheckRetryInterval, false)
+func checkBrokerUnreadyRequeues(t *testing.T, scheme *runtime.Scheme) {
+	b := &mesheryv1alpha1.Broker{
+		ObjectMeta: metav1.ObjectMeta{Name: testBrokerName, Namespace: testMesheryNamespace, Finalizers: []string{brokerFinalizer, otherFinalizer}},
+		Spec:       mesheryv1alpha1.BrokerSpec{Size: 1},
+		Status: mesheryv1alpha1.BrokerStatus{Conditions: []metav1.Condition{
+			{Type: legacyProcessingCondition, Status: metav1.ConditionTrue, Reason: "Reconciling"},
+		}},
+	}
+	base := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&mesheryv1alpha1.Broker{}).WithObjects(b).Build()
+	c := interceptor.NewClient(base, interceptor.Funcs{Patch: ssaCreateOrIgnore})
+	r := &BrokerReconciler{Client: c, Scheme: scheme, Log: logr.Discard(), KubeConfig: &rest.Config{}}
 
-		current := &mesheryv1alpha1.Broker{}
-		if getErr := c.Get(context.Background(), client.ObjectKeyFromObject(b), current); getErr != nil {
-			t.Fatal(getErr)
-		}
-		if len(current.Finalizers) != 1 || current.Finalizers[0] != otherFinalizer {
-			t.Fatalf("finalizers after reconcile = %v, want only %s", current.Finalizers, otherFinalizer)
-		}
-		ready := meta.FindStatusCondition(current.Status.Conditions, "Ready")
-		if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != healthCheckFailedReason {
-			t.Fatalf("Ready condition = %+v, want False/%s", ready, healthCheckFailedReason)
-		}
-		if stale := meta.FindStatusCondition(current.Status.Conditions, legacyProcessingCondition); stale != nil {
-			t.Errorf("the legacy %s condition must be dropped, found %+v", legacyProcessingCondition, stale)
-		}
+	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(b)})
+	assertReconcileContract(t, res, err, healthCheckRetryInterval, false)
+
+	current := &mesheryv1alpha1.Broker{}
+	if getErr := c.Get(context.Background(), client.ObjectKeyFromObject(b), current); getErr != nil {
+		t.Fatal(getErr)
+	}
+	if len(current.Finalizers) != 1 || current.Finalizers[0] != otherFinalizer {
+		t.Fatalf("finalizers after reconcile = %v, want only %s", current.Finalizers, otherFinalizer)
+	}
+	ready := meta.FindStatusCondition(current.Status.Conditions, "Ready")
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != healthCheckFailedReason {
+		t.Fatalf("Ready condition = %+v, want False/%s", ready, healthCheckFailedReason)
+	}
+	if stale := meta.FindStatusCondition(current.Status.Conditions, legacyProcessingCondition); stale != nil {
+		t.Errorf("the legacy %s condition must be dropped, found %+v", legacyProcessingCondition, stale)
+	}
+}
+
+func checkBrokerLookupErrorReturnsErr(t *testing.T, scheme *runtime.Scheme) {
+	b := &mesheryv1alpha1.Broker{
+		ObjectMeta: metav1.ObjectMeta{Name: testBrokerName, Namespace: testMesheryNamespace, Finalizers: []string{brokerFinalizer}},
+		Spec:       mesheryv1alpha1.BrokerSpec{Size: 1},
+	}
+	base := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&mesheryv1alpha1.Broker{}).WithObjects(b).Build()
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Patch: ssaCreateOrIgnore,
+		Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*appsv1.StatefulSet); ok {
+				return apierrors.NewForbidden(schema.GroupResource{Group: appsv1.GroupName, Resource: testStatefulSetResource}, key.Name, nil)
+			}
+			return cli.Get(ctx, key, obj, opts...)
+		},
 	})
+	r := &BrokerReconciler{Client: c, Scheme: scheme, Log: logr.Discard(), KubeConfig: &rest.Config{}}
 
-	t.Run("BrokerReconciler API lookup error returns err without RequeueAfter", func(t *testing.T) {
-		b := &mesheryv1alpha1.Broker{
-			ObjectMeta: metav1.ObjectMeta{Name: testBrokerName, Namespace: testMesheryNamespace, Finalizers: []string{brokerFinalizer}},
-			Spec:       mesheryv1alpha1.BrokerSpec{Size: 1},
-		}
-		base := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&mesheryv1alpha1.Broker{}).WithObjects(b).Build()
-		c := interceptor.NewClient(base, interceptor.Funcs{
-			Patch: ssaCreateOrIgnore,
-			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if _, ok := obj.(*appsv1.StatefulSet); ok {
-					return apierrors.NewForbidden(schema.GroupResource{Group: appsv1.GroupName, Resource: testStatefulSetResource}, key.Name, nil)
-				}
-				return cli.Get(ctx, key, obj, opts...)
+	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(b)})
+	assertReconcileContract(t, res, err, 0, true)
+}
+
+func checkMeshSyncUnreadyRequeues(t *testing.T, scheme *runtime.Scheme) {
+	m := &mesheryv1alpha1.MeshSync{
+		ObjectMeta: metav1.ObjectMeta{Name: testMeshSyncName, Namespace: testMesheryNamespace, Finalizers: []string{meshsyncFinalizer, otherFinalizer}},
+		Spec: mesheryv1alpha1.MeshSyncSpec{
+			Size: 1,
+			Broker: mesheryv1alpha1.MeshsyncBroker{
+				Custom: mesheryv1alpha1.CustomMeshsyncBroker{URL: testNatsURL},
 			},
-		})
-		r := &BrokerReconciler{Client: c, Scheme: scheme, Log: logr.Discard(), KubeConfig: &rest.Config{}}
+		},
+	}
+	base := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&mesheryv1alpha1.MeshSync{}).WithObjects(m).Build()
+	c := interceptor.NewClient(base, interceptor.Funcs{Patch: ssaCreateOrIgnore})
+	r := &MeshSyncReconciler{Client: c, Scheme: scheme, Log: logr.Discard(), KubeConfig: &rest.Config{}}
 
-		res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(b)})
-		assertReconcileContract(t, res, err, 0, true)
+	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(m)})
+	assertReconcileContract(t, res, err, healthCheckRetryInterval, false)
+
+	current := &mesheryv1alpha1.MeshSync{}
+	if getErr := c.Get(context.Background(), client.ObjectKeyFromObject(m), current); getErr != nil {
+		t.Fatal(getErr)
+	}
+	if len(current.Finalizers) != 1 || current.Finalizers[0] != otherFinalizer {
+		t.Fatalf("finalizers after reconcile = %v, want only %s", current.Finalizers, otherFinalizer)
+	}
+	ready := meta.FindStatusCondition(current.Status.Conditions, meshsyncReadyCondition)
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != healthCheckFailedReason {
+		t.Fatalf("Ready condition = %+v, want False/%s", ready, healthCheckFailedReason)
+	}
+}
+
+func checkMeshSyncLookupErrorReturnsErr(t *testing.T, scheme *runtime.Scheme) {
+	m := &mesheryv1alpha1.MeshSync{
+		ObjectMeta: metav1.ObjectMeta{Name: testMeshSyncName, Namespace: testMesheryNamespace, Finalizers: []string{meshsyncFinalizer}},
+		Spec: mesheryv1alpha1.MeshSyncSpec{
+			Size: 1,
+			Broker: mesheryv1alpha1.MeshsyncBroker{
+				Custom: mesheryv1alpha1.CustomMeshsyncBroker{URL: testNatsURL},
+			},
+		},
+	}
+	base := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&mesheryv1alpha1.MeshSync{}).WithObjects(m).Build()
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Patch: ssaCreateOrIgnore,
+		Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok {
+				return apierrors.NewForbidden(schema.GroupResource{Group: appsv1.GroupName, Resource: testDeploymentResource}, key.Name, nil)
+			}
+			return cli.Get(ctx, key, obj, opts...)
+		},
 	})
+	r := &MeshSyncReconciler{Client: c, Scheme: scheme, Log: logr.Discard(), KubeConfig: &rest.Config{}}
 
-	t.Run("MeshSyncReconciler unready Deployment requeues after 5s without error", func(t *testing.T) {
-		m := &mesheryv1alpha1.MeshSync{
-			ObjectMeta: metav1.ObjectMeta{Name: testMeshSyncName, Namespace: testMesheryNamespace, Finalizers: []string{meshsyncFinalizer, otherFinalizer}},
-			Spec: mesheryv1alpha1.MeshSyncSpec{
-				Size: 1,
-				Broker: mesheryv1alpha1.MeshsyncBroker{
-					Custom: mesheryv1alpha1.CustomMeshsyncBroker{URL: testNatsURL},
-				},
-			},
-		}
-		base := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&mesheryv1alpha1.MeshSync{}).WithObjects(m).Build()
-		c := interceptor.NewClient(base, interceptor.Funcs{Patch: ssaCreateOrIgnore})
-		r := &MeshSyncReconciler{Client: c, Scheme: scheme, Log: logr.Discard(), KubeConfig: &rest.Config{}}
-
-		res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(m)})
-		assertReconcileContract(t, res, err, healthCheckRetryInterval, false)
-
-		current := &mesheryv1alpha1.MeshSync{}
-		if getErr := c.Get(context.Background(), client.ObjectKeyFromObject(m), current); getErr != nil {
-			t.Fatal(getErr)
-		}
-		if len(current.Finalizers) != 1 || current.Finalizers[0] != otherFinalizer {
-			t.Fatalf("finalizers after reconcile = %v, want only %s", current.Finalizers, otherFinalizer)
-		}
-		ready := meta.FindStatusCondition(current.Status.Conditions, meshsyncReadyCondition)
-		if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != healthCheckFailedReason {
-			t.Fatalf("Ready condition = %+v, want False/%s", ready, healthCheckFailedReason)
-		}
-	})
-
-	t.Run("MeshSyncReconciler API lookup error returns err without RequeueAfter", func(t *testing.T) {
-		m := &mesheryv1alpha1.MeshSync{
-			ObjectMeta: metav1.ObjectMeta{Name: testMeshSyncName, Namespace: testMesheryNamespace, Finalizers: []string{meshsyncFinalizer}},
-			Spec: mesheryv1alpha1.MeshSyncSpec{
-				Size: 1,
-				Broker: mesheryv1alpha1.MeshsyncBroker{
-					Custom: mesheryv1alpha1.CustomMeshsyncBroker{URL: testNatsURL},
-				},
-			},
-		}
-		base := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&mesheryv1alpha1.MeshSync{}).WithObjects(m).Build()
-		c := interceptor.NewClient(base, interceptor.Funcs{
-			Patch: ssaCreateOrIgnore,
-			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if _, ok := obj.(*appsv1.Deployment); ok {
-					return apierrors.NewForbidden(schema.GroupResource{Group: appsv1.GroupName, Resource: testDeploymentResource}, key.Name, nil)
-				}
-				return cli.Get(ctx, key, obj, opts...)
-			},
-		})
-		r := &MeshSyncReconciler{Client: c, Scheme: scheme, Log: logr.Discard(), KubeConfig: &rest.Config{}}
-
-		res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(m)})
-		assertReconcileContract(t, res, err, 0, true)
-	})
+	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(m)})
+	assertReconcileContract(t, res, err, 0, true)
 }
 
 func TestDeletionRemovesLegacyFinalizer(t *testing.T) {
